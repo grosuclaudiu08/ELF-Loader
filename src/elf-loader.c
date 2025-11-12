@@ -10,6 +10,8 @@
 #include <fcntl.h>
 #include <elf.h>
 #include <string.h>
+#include <time.h>
+#include <errno.h>
 
 void *map_elf(const char *filename)
 {
@@ -32,7 +34,7 @@ void *map_elf(const char *filename)
 		close(fd);
 		exit(1);
 	}
-
+	close(fd);
 	return file;
 }
 
@@ -66,6 +68,17 @@ void load_and_run(const char *filename, int argc, char **argv, char **envp)
 	 */
 	Elf64_Phdr *program_headers = (Elf64_Phdr *)((char *)elf_contents + header->e_phoff);
 	const size_t page_size = 0x1000;//O pagina are 4KB
+	Elf64_Addr load_addr_start = 0;
+	int is_pie;
+
+	if (header->e_type == ET_DYN)
+		is_pie = 1;
+	else
+		is_pie = 0;
+
+	srandom(time(NULL));
+	if (is_pie)
+		load_addr_start = (Elf64_Addr)((random() & 0x7FFFF000ULL) + 0x550000000000ULL);
 
 	for (int i = 0; i < header->e_phnum; i++) {
 		if (program_headers[i].p_type == PT_LOAD) {
@@ -73,19 +86,36 @@ void load_and_run(const char *filename, int argc, char **argv, char **envp)
 			Elf64_Addr mmap_end = (program_headers[i].p_vaddr + program_headers[i].p_memsz + page_size - 1) & ~(page_size - 1);
 			size_t mmap_size = mmap_end - mmap_start;
 
-			void *response = mmap((void *)mmap_start, mmap_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+			int mmap_pie_flags = MAP_PRIVATE | MAP_ANONYMOUS;
+			void *mmap_pie_addr = NULL;
+
+			if (is_pie) {
+				//PIE
+				mmap_pie_flags = mmap_pie_flags | MAP_FIXED;
+				mmap_pie_addr = (void *)(load_addr_start + mmap_start);
+			} else {
+				//NON-PIE
+				mmap_pie_flags = mmap_pie_flags | MAP_FIXED;
+				mmap_pie_addr = (void *)mmap_start;
+			}
+
+			//Mapare cu adresele si flag-urile PIE / NON-PIE
+			void *response = mmap(mmap_pie_addr, mmap_size, PROT_READ | PROT_WRITE | PROT_EXEC, mmap_pie_flags, -1, 0);
 
 			if (response == MAP_FAILED) {
 				perror("mmap  fail");
 				exit(1);
 			}
-			void *memcpy_src = (char *)(elf_contents) + program_headers[i].p_offset;
-			void *memcpy_dest = (void *)program_headers[i].p_vaddr;
 
+			void *memcpy_src = (char *)(elf_contents) + program_headers[i].p_offset;
+			void *memcpy_dest = (void *)(load_addr_start + program_headers[i].p_vaddr);
+
+			//Copiere
 			memcpy(memcpy_dest, memcpy_src, program_headers[i].p_filesz);
 
+			//Daca mai ramane ceva pune zerouri
 			if (program_headers[i].p_memsz > program_headers[i].p_filesz)
-				memset((void *)(program_headers[i].p_vaddr + program_headers[i].p_filesz), 0, program_headers[i].p_memsz - program_headers[i].p_filesz);
+				memset((void *)(load_addr_start + program_headers[i].p_vaddr + program_headers[i].p_filesz), 0, program_headers[i].p_memsz - program_headers[i].p_filesz);
 			int permissions = 0;
 
 			//Operatii pe biti
@@ -98,7 +128,7 @@ void load_and_run(const char *filename, int argc, char **argv, char **envp)
 			if (program_headers[i].p_flags & PF_X)
 				permissions = permissions | PROT_EXEC;
 
-			int protect_response = mprotect((void *)mmap_start, mmap_size, permissions);
+			int protect_response = mprotect((void *)(load_addr_start + mmap_start), mmap_size, permissions);
 
 			if (protect_response < 0) {
 				perror("mprotect fail");
@@ -120,7 +150,7 @@ void load_and_run(const char *filename, int argc, char **argv, char **envp)
 	 *	- auxv vector (with entries like AT_PHDR, AT_PHENT, AT_PHNUM, etc.)
 	 * Note: Beware of the AT_RANDOM, AT_PHDR entries, the application will crash if you do not set them up properly.
 	 */
-	#define STACK_SIZE (8 * 1024 * 1024)
+	#define STACK_SIZE (8 * 1024 * 1024)//8MB - default size
 	void *stack_mem = mmap(NULL, STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
 	if (stack_mem == MAP_FAILED) {
@@ -138,6 +168,7 @@ void load_and_run(const char *filename, int argc, char **argv, char **envp)
 	char *sp_argv[argc + 1];
 	char *sp_envp[envp_number + 1];
 
+	//Calculul noilor argv si envp pentru stiva sp
 	for (int i = 0; i < argc; i++) {
 		int k = strlen(argv[i]) + 1;
 
@@ -158,6 +189,82 @@ void load_and_run(const char *filename, int argc, char **argv, char **envp)
 	}
 	sp_envp[envp_number] = NULL;
 
+	//Rezerv 16 bytes
+	sp = (void *)((uintptr_t)sp & ~15L);
+	sp = (char *)sp - 16;
+	unsigned long r[2];
+
+	r[0] = random();
+	r[1] = random();
+	memcpy(sp, r, 16);
+	char *at_random = (char *)sp;
+
+	//Adaug perechile auxv pe stiva
+	Elf64_auxv_t *auxv = (Elf64_auxv_t *)sp;
+
+	//Sfarsitul "auxv"
+	auxv--;
+	auxv->a_type = AT_NULL;
+	auxv->a_un.a_val = 0;
+
+	//Pointer la memorie aleatorie
+	auxv--;
+	auxv->a_type = AT_RANDOM;
+	auxv->a_un.a_val = (uintptr_t)at_random;
+
+	//Calculeaza adresa "program_headers"
+	Elf64_Addr address_phdr = load_addr_start + header->e_phoff;
+
+	for (int i = 0; i < header->e_phnum; i++) {
+		if (program_headers[i].p_type != PT_LOAD)
+			continue;
+
+		Elf64_Off start_offset_phdr = program_headers[i].p_offset;
+		Elf64_Off end_offset_phdr = start_offset_phdr + program_headers[i].p_filesz;
+
+		if (header->e_phoff >= start_offset_phdr && header->e_phoff < end_offset_phdr) {
+			address_phdr = load_addr_start + program_headers[i].p_vaddr + (header->e_phoff - start_offset_phdr);
+			break;
+		}
+	}
+
+	auxv--;
+	auxv->a_type = AT_PHDR;
+	auxv->a_un.a_val = address_phdr;
+
+	//Numarul de elemente din "program_headers"
+	auxv--;
+	auxv->a_type = AT_PHNUM;
+	auxv->a_un.a_val = header->e_phnum;
+
+	//Dimensiunea unui element "program_headers"
+	auxv--;
+	auxv->a_type = AT_PHENT;
+	auxv->a_un.a_val = header->e_phentsize;
+
+	//Adresa de intrare
+	auxv--;
+	auxv->a_type = AT_ENTRY;
+	auxv->a_un.a_val = load_addr_start + header->e_entry;
+
+	//Dimensiunea paginii
+	auxv--;
+	auxv->a_type = AT_PAGESZ;
+	auxv->a_un.a_val = page_size;
+
+	//Actualizam stiva
+	sp = (void *)auxv;
+
+	//Pun envp , argv si argc pe stiva
+	sp = (char *)sp - (envp_number + 1) * sizeof(char *);
+	memcpy(sp, sp_envp, (envp_number + 1) * sizeof(char *));
+
+	sp = (char *)sp - (argc + 1) * sizeof(char *);
+	memcpy(sp, sp_argv, (argc + 1) * sizeof(char *));
+
+	sp = (char *)sp - sizeof(long);
+	*(long *)sp = (long)argc;
+
 	/**
 	 * TODO: Support Static PIE Executables
 	 * Map PT_LOAD segments at a random load base.
@@ -166,7 +273,7 @@ void load_and_run(const char *filename, int argc, char **argv, char **envp)
 	 */
 
 	// TODO: Set the entry point and the stack pointer
-	void (*entry)() = (void (*)())header->e_entry;
+	void (*entry)() = (void (*)())(load_addr_start + header->e_entry);
 
 	// Transfer control
 	__asm__ __volatile__(
